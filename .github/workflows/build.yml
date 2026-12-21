@@ -70,22 +70,33 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android 34 platform and build-tools
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+      - name: Install Android SDK packages (preinstalled SDK)
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          echo "sdkmanager=$SDKM ANDROID_HOME=$ANDROID_HOME"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          ls "$ANDROID_HOME/platforms"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
       - name: Fetch DumpCS-Filter app source
         run: |
           curl -fsSL https://codeload.github.com/fvgfgtxdeujv/DumpCS-Filter/tar.gz/refs/heads/main -o app.tar.gz
           mkdir -p appsrc
           tar -xzf app.tar.gz -C appsrc --strip-components=1
-      - name: Inject fixed engine and enable exec of bundled CLI
+      - name: Inject fixed engine and bundled CLI
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path("appsrc/src/main/AndroidManifest.xml")
           s = p.read_text()
           if "extractNativeLibs" not in s:
-              s = s.replace('android:largeHeap="true"', 'android:largeHeap="true"\n        android:extractNativeLibs="true"', 1)
+              if 'android:largeHeap="true"' in s:
+                  s = s.replace('android:largeHeap="true"', 'android:largeHeap="true"\n        android:extractNativeLibs="true"', 1)
+              else:
+                  s = s.replace('<application ', '<application android:extractNativeLibs="true" ', 1)
           p.write_text(s)
           PY
           rm -rf appsrc/src/main/jniLibs/arm64-v8a appsrc/src/main/jniLibs/armeabi-v7a
@@ -93,14 +104,16 @@ jobs:
           cp artifacts/jni-shim/librodroid_il2cppdumper.so appsrc/src/main/jniLibs/arm64-v8a/
           cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 appsrc/src/main/jniLibs/arm64-v8a/libdumper_cli.so
           chmod 755 appsrc/src/main/jniLibs/arm64-v8a/*
-          grep -n extractNativeLibs appsrc/src/main/AndroidManifest.xml
+          awk '/extractNativeLibs|jniLibs/ {print}' appsrc/src/main/AndroidManifest.xml
+          ls -lh appsrc/src/main/jniLibs/arm64-v8a/
       - name: Build debug APK
         run: |
           chmod +x appsrc/gradlew
           cd appsrc
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
           ls -lh build/outputs/apk/debug/
           cp build/outputs/apk/debug/app-debug.apk ../DumpCS-Filter-fixed-arm64.apk
+          ls -lh ../DumpCS-Filter-fixed-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
           name: apk-dumpcs
@@ -119,9 +132,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android build-tools
-        run: sdkmanager "build-tools;34.0.0" > /dev/null || true
+      - name: Install Android SDK build-tools (preinstalled SDK)
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          echo "sdkmanager=$SDKM ANDROID_HOME=$ANDROID_HOME"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "build-tools;34.0.0" "platforms;android-34"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
       - name: Repackage official Rodroid v6.1 APK with fixed engine
         run: |
           curl -fsSL -o rodroid-v6.1.apk "https://github.com/rodroidmods/rodroid-il2cppdumper/releases/download/v6.1/Rodroid.Il2cppDumper.v6.1.apk"
@@ -132,14 +152,20 @@ jobs:
           p = Path("dec/AndroidManifest.xml")
           s = p.read_text()
           if "extractNativeLibs" not in s:
-              s = s.replace('<application ', '<application android:extractNativeLibs="true" ', 1)
-          p.write_text(s)
+              if "<application " in s:
+                  # Insert right after the opening application tag name, before existing attrs.
+                  s = s.replace('<application ', '<application android:extractNativeLibs="true" ', 1)
+              else:
+                  raise SystemExit("application tag not found")
+              p.write_text(s)
           PY
           cp artifacts/jni-shim/librodroid_il2cppdumper.so dec/lib/arm64-v8a/librodroid_il2cppdumper.so
           cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 dec/lib/arm64-v8a/libdumper_cli.so
           chmod 755 dec/lib/arm64-v8a/*
+          grep -o 'android:extractNativeLibs="[^"]*"' dec/AndroidManifest.xml | head -1
           java -jar apktool.jar b dec -o unsigned.apk
-          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          echo "build-tools=$BT"
           "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
           keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
           "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out Rodroid-IL2CPP-Dumper-8.5-arm64.apk aligned.apk
