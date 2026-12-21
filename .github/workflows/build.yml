@@ -1,0 +1,55 @@
+name: build-dumper
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  android-cli:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream il2cpp-dumper-rs master
+        run: |
+          curl -fsSL https://codeload.github.com/rodroidmods/il2cpp-dumper-rs/tar.gz/refs/heads/master -o src.tar.gz
+          mkdir -p src
+          tar -xzf src.tar.gz -C src --strip-components=1
+
+      - name: Overlay patched files
+        run: |
+          if [ -d overlay ]; then cp -rv overlay/. src/; fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Android arm64 CLI
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+          echo "NDK=$NDK"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TC/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TC/llvm-ar"
+          export RANLIB_aarch64_linux_android="$TC/llvm-ranlib"
+          cargo build --release --locked --target aarch64-linux-android --bin il2cpp_dumper --manifest-path src/Cargo.toml
+          cp src/target/aarch64-linux-android/release/il2cpp_dumper il2cpp_dumper-arm64
+          ls -lh il2cpp_dumper-arm64
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" il2cpp_dumper-arm64 --repo "${{ github.repository }}" --title "$TAG" --notes "Android arm64 il2cpp_dumper (built from il2cpp-dumper-rs master)" || true
+          gh release view "$TAG" --repo "${{ github.repository }}" --json assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp_dumper-arm64
+          path: il2cpp_dumper-arm64
