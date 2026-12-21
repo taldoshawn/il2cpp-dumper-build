@@ -9,25 +9,21 @@ permissions:
   contents: write
 
 jobs:
-  android-cli:
+  cli:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
       - name: Fetch upstream il2cpp-dumper-rs master
         run: |
           curl -fsSL https://codeload.github.com/rodroidmods/il2cpp-dumper-rs/tar.gz/refs/heads/master -o src.tar.gz
           mkdir -p src
           tar -xzf src.tar.gz -C src --strip-components=1
-
       - name: Overlay patched files
         run: |
           if [ -d overlay ]; then cp -rv overlay/. src/; fi
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
       - name: Build Android arm64 CLI
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)}"
@@ -40,16 +36,138 @@ jobs:
           cargo build --release --locked --target aarch64-linux-android --bin il2cpp_dumper --manifest-path src/Cargo.toml
           cp src/target/aarch64-linux-android/release/il2cpp_dumper il2cpp_dumper-arm64
           ls -lh il2cpp_dumper-arm64
-
-      - name: Publish release asset
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" il2cpp_dumper-arm64 --repo "${{ github.repository }}" --title "$TAG" --notes "Android arm64 il2cpp_dumper (built from il2cpp-dumper-rs master)" || true
-          gh release view "$TAG" --repo "${{ github.repository }}" --json assets
-
       - uses: actions/upload-artifact@v4
         with:
           name: il2cpp_dumper-arm64
           path: il2cpp_dumper-arm64
+
+  shim:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 JNI shim
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+          echo "NDK=$NDK"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TC/aarch64-linux-android26-clang" -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -o librodroid_il2cppdumper.so android/jni_shim.c -ldl
+          ls -lh librodroid_il2cppdumper.so
+          "$TC/llvm-nm" -D --defined-only librodroid_il2cppdumper.so | grep DumperBridge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-shim
+          path: librodroid_il2cppdumper.so
+
+  apk-dumpcs:
+    needs: [cli, shim]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android 34 platform and build-tools
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+      - name: Fetch DumpCS-Filter app source
+        run: |
+          curl -fsSL https://codeload.github.com/fvgfgtxdeujv/DumpCS-Filter/tar.gz/refs/heads/main -o app.tar.gz
+          mkdir -p appsrc
+          tar -xzf app.tar.gz -C appsrc --strip-components=1
+      - name: Inject fixed engine and enable exec of bundled CLI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("appsrc/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          if "extractNativeLibs" not in s:
+              s = s.replace('android:largeHeap="true"', 'android:largeHeap="true"\n        android:extractNativeLibs="true"', 1)
+          p.write_text(s)
+          PY
+          rm -rf appsrc/src/main/jniLibs/arm64-v8a appsrc/src/main/jniLibs/armeabi-v7a
+          mkdir -p appsrc/src/main/jniLibs/arm64-v8a
+          cp artifacts/jni-shim/librodroid_il2cppdumper.so appsrc/src/main/jniLibs/arm64-v8a/
+          cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 appsrc/src/main/jniLibs/arm64-v8a/libdumper_cli.so
+          chmod 755 appsrc/src/main/jniLibs/arm64-v8a/*
+          grep -n extractNativeLibs appsrc/src/main/AndroidManifest.xml
+      - name: Build debug APK
+        run: |
+          chmod +x appsrc/gradlew
+          cd appsrc
+          ./gradlew assembleDebug --no-daemon
+          ls -lh build/outputs/apk/debug/
+          cp build/outputs/apk/debug/app-debug.apk ../DumpCS-Filter-fixed-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-dumpcs
+          path: DumpCS-Filter-fixed-arm64.apk
+
+  apk-rodroid:
+    needs: [cli, shim]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android build-tools
+        run: sdkmanager "build-tools;34.0.0" > /dev/null || true
+      - name: Repackage official Rodroid v6.1 APK with fixed engine
+        run: |
+          curl -fsSL -o rodroid-v6.1.apk "https://github.com/rodroidmods/rodroid-il2cppdumper/releases/download/v6.1/Rodroid.Il2cppDumper.v6.1.apk"
+          curl -fsSL -o apktool.jar "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar"
+          java -jar apktool.jar d -f -o dec rodroid-v6.1.apk
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("dec/AndroidManifest.xml")
+          s = p.read_text()
+          if "extractNativeLibs" not in s:
+              s = s.replace('<application ', '<application android:extractNativeLibs="true" ', 1)
+          p.write_text(s)
+          PY
+          cp artifacts/jni-shim/librodroid_il2cppdumper.so dec/lib/arm64-v8a/librodroid_il2cppdumper.so
+          cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 dec/lib/arm64-v8a/libdumper_cli.so
+          chmod 755 dec/lib/arm64-v8a/*
+          java -jar apktool.jar b dec -o unsigned.apk
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out Rodroid-IL2CPP-Dumper-8.5-arm64.apk aligned.apk
+          "$BT/apksigner" verify --print-certs Rodroid-IL2CPP-Dumper-8.5-arm64.apk | head -5
+          ls -lh Rodroid-IL2CPP-Dumper-8.5-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-rodroid
+          path: Rodroid-IL2CPP-Dumper-8.5-arm64.apk
+
+  publish:
+    needs: [cli, shim, apk-dumpcs, apk-rodroid]
+    if: always() && needs.cli.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 dist/
+          cp artifacts/apk-dumpcs/*.apk dist/ 2>/dev/null || true
+          cp artifacts/apk-rodroid/*.apk dist/ 2>/dev/null || true
+          ls -lh dist
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "$TAG" --notes "Fixed il2cpp-dumper-rs 8.5 (offline). CLI + Android apps."
+          gh release view "$TAG" --repo "${{ github.repository }}" --json assets
