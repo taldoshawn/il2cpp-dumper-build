@@ -21,6 +21,8 @@ jobs:
       - name: Overlay patched files
         run: |
           if [ -d overlay ]; then cp -rv overlay/. src/; fi
+      - name: Generate in-process JNI CLI module
+        run: python3 android/make_jni_cli.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -33,13 +35,18 @@ jobs:
           export CC_aarch64_linux_android="$TC/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TC/llvm-ar"
           export RANLIB_aarch64_linux_android="$TC/llvm-ranlib"
-          cargo build --release --locked --target aarch64-linux-android --bin il2cpp_dumper --manifest-path src/Cargo.toml
+          cargo build --release --target aarch64-linux-android --bin il2cpp_dumper --lib --manifest-path src/Cargo.toml
           cp src/target/aarch64-linux-android/release/il2cpp_dumper il2cpp_dumper-arm64
-          ls -lh il2cpp_dumper-arm64
+          cp src/target/aarch64-linux-android/release/libil2cpp_dumper.so librodroid_il2cppdumper_rust.so
+          ls -lh il2cpp_dumper-arm64 librodroid_il2cppdumper_rust.so
       - uses: actions/upload-artifact@v4
         with:
           name: il2cpp_dumper-arm64
           path: il2cpp_dumper-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-rust
+          path: librodroid_il2cppdumper_rust.so
 
   shim:
     runs-on: ubuntu-22.04
@@ -101,8 +108,7 @@ jobs:
           PY
           rm -rf appsrc/src/main/jniLibs/arm64-v8a appsrc/src/main/jniLibs/armeabi-v7a
           mkdir -p appsrc/src/main/jniLibs/arm64-v8a
-          cp artifacts/jni-shim/librodroid_il2cppdumper.so appsrc/src/main/jniLibs/arm64-v8a/
-          cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 appsrc/src/main/jniLibs/arm64-v8a/libdumper_cli.so
+          cp artifacts/jni-rust/librodroid_il2cppdumper_rust.so appsrc/src/main/jniLibs/arm64-v8a/librodroid_il2cppdumper.so
           chmod 755 appsrc/src/main/jniLibs/arm64-v8a/*
           awk '/extractNativeLibs|jniLibs/ {print}' appsrc/src/main/AndroidManifest.xml
           ls -lh appsrc/src/main/jniLibs/arm64-v8a/
@@ -112,7 +118,7 @@ jobs:
           cd appsrc
           ./gradlew assembleDebug --no-daemon --stacktrace
           ls -lh build/outputs/apk/debug/
-          cp build/outputs/apk/debug/app-debug.apk ../DumpCS-Filter-fixed-arm64.apk
+          cp build/outputs/apk/debug/DumpCSFilter-debug.apk ../DumpCS-Filter-fixed-arm64.apk
           ls -lh ../DumpCS-Filter-fixed-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -159,8 +165,7 @@ jobs:
                   raise SystemExit("application tag not found")
               p.write_text(s)
           PY
-          cp artifacts/jni-shim/librodroid_il2cppdumper.so dec/lib/arm64-v8a/librodroid_il2cppdumper.so
-          cp artifacts/il2cpp_dumper-arm64/il2cpp_dumper-arm64 dec/lib/arm64-v8a/libdumper_cli.so
+          cp artifacts/jni-rust/librodroid_il2cppdumper_rust.so dec/lib/arm64-v8a/librodroid_il2cppdumper.so
           chmod 755 dec/lib/arm64-v8a/*
           grep -o 'android:extractNativeLibs="[^"]*"' dec/AndroidManifest.xml | head -1
           java -jar apktool.jar b dec -o unsigned.apk
